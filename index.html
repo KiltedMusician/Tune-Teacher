@@ -1,0 +1,971 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Tune Teacher</title>
+
+<style>
+body {
+font-family: Arial, sans-serif;
+background: #eef2f5;
+color: #243444;
+max-width: 760px;
+margin: 30px auto;
+padding: 0 18px;
+}
+
+section {
+background: white;
+padding: 20px;
+margin: 18px 0;
+border-radius: 12px;
+}
+
+h1 { margin-bottom: 6px; }
+
+button, input {
+font: inherit;
+margin: 5px;
+}
+
+button {
+padding: 10px 14px;
+cursor: pointer;
+}
+
+button:disabled { cursor: wait; }
+
+input[type="number"] { width: 95px; }
+
+audio {
+width: 100%;
+margin-top: 15px;
+}
+
+li { margin: 8px 0; }
+
+#status {
+padding: 15px;
+background: #e7f2ff;
+border-radius: 8px;
+font-size: 20px;
+}
+
+.hint {
+color: #536474;
+line-height: 1.5;
+}
+
+.tuner-display { text-align: center; }
+
+#tunerNote {
+font-size: 48px;
+font-weight: bold;
+}
+
+#tunerMeter {
+display: block;
+width: 100%;
+height: 32px;
+}
+</style>
+</head>
+
+<body>
+<h1>Tune Teacher</h1>
+<p>Listen to a phrase. Play it back. Move on when you're ready.</p>
+
+<section>
+<h2>1. Open a recording</h2>
+<input id="file" type="file" accept="audio/*">
+<audio id="audio" controls></audio>
+
+<p class="hint">
+Use the player's timeline to find your phrase boundaries.
+Times below are in seconds.
+</p>
+</section>
+
+<section>
+<h2>2. Mark your phrases</h2>
+
+<p>
+<label>
+Start:
+<input id="start" type="number" min="0"
+step="0.01" value="0">
+</label>
+<button id="markStart">Use current position</button>
+</p>
+
+<p>
+<label>
+End:
+<input id="end" type="number" min="0"
+step="0.01" value="0">
+</label>
+<button id="markEnd">Use current position</button>
+</p>
+
+<button id="preview">Preview marked phrase</button>
+<button id="add">Add phrase</button>
+<button id="clear">Clear phrases</button>
+
+<ol id="phrases"></ol>
+
+<p>
+<button id="savePhrasing">Save phrasing</button>
+<button id="loadPhrasing">Load phrasing</button>
+<input id="phrasingFile" type="file"
+accept=".json,application/json" hidden>
+</p>
+
+<p class="hint">
+Add phrases in tune order. For a smooth transition,
+make each phrase end where the next one starts.
+Click Save phrasing to download your phrase marks.
+Next time, open the same recording first, then click
+Load phrasing and choose the saved file.
+Save again whenever you change your phrases.
+</p>
+</section>
+
+<section>
+<h2>3. Practice</h2>
+
+<p class="hint">
+Allow microphone access when asked.
+After the app plays, play your instrument.
+About a second of silence tells it you have finished,
+and it plays the phrase again. It detects sound and
+silence, not whether you played the correct notes.
+If the microphone picks up the recording, try headphones.
+</p>
+
+<button id="begin">Start practice</button>
+<button id="stop">Stop</button>
+<button id="next">Next phrase — Space</button>
+
+<p id="status" role="status">Open a recording to begin.</p>
+
+<label>
+Microphone sensitivity:
+<input id="sensitivity" type="range"
+min="1" max="30" value="8">
+</label>
+
+<p class="hint">
+Move right if it misses your playing.
+Move left if room noise triggers it.
+Space advances only during practice, and not while
+you're editing a field, focusing a button, or using
+the recording player.
+</p>
+</section>
+
+<section>
+<h2>4. Tuner</h2>
+
+<button id="toggleTuner">Turn tuner on</button>
+
+<p>
+<label>
+Reference A:
+<input id="referenceA" type="number"
+min="400" max="480" step="0.1" value="440">
+Hz
+</label>
+</p>
+
+<div class="tuner-display">
+<div id="tunerNote">—</div>
+<p id="tunerFrequency">No note detected</p>
+
+<label for="tunerMeter">Flat ← In tune → Sharp</label>
+<meter id="tunerMeter" min="-50" max="50" value="0">
+</meter>
+
+<p id="tunerReading" role="status">Tuner off.</p>
+</div>
+
+<p class="hint">
+Play one steady note at a time. A green note name means
+within 5 cents of the nearest note. The tuner pauses
+while the recording plays. Very low notes, background
+noise, and strong overtones can make readings less reliable.
+This is an equal-tempered chromatic tuner; some instruments
+use different tuning relationships.
+</p>
+
+<p class="hint">
+Microphone audio is processed in your browser, not uploaded.
+Use an HTTPS website, or localhost when testing on a computer.
+Stop practice and turn the tuner off to release the microphone.
+Keep this page visible while practicing.
+</p>
+</section>
+
+<script>
+"use strict";
+
+const get = id => document.getElementById(id);
+const audio = get("audio");
+const phrases = [];
+
+const microphoneMessage =
+"Microphone unavailable. Use HTTPS or localhost, " +
+"and allow microphone access. Also check that a " +
+"microphone is connected and available.";
+
+let recordingURL = null;
+let recordingFile = null;
+let practicing = false;
+let currentPhrase = 0;
+let mode = "idle";
+let segmentEnd = 0;
+let heardPlaying = false;
+let lastSound = 0;
+let listenAfter = 0;
+
+let microphoneStream = null;
+let audioContext = null;
+let microphoneSource = null;
+let analyser = null;
+let samples = null;
+
+let practiceStarting = false;
+let practiceRequest = 0;
+let playbackRequest = 0;
+
+let tunerEnabled = false;
+let tunerStarting = false;
+let lastTunerUpdate = 0;
+let lastDetectedNote = null;
+let smoothedFrequency = null;
+
+function status(message) {
+get("status").textContent = message;
+}
+
+function updateStartButtons() {
+const busy = practiceStarting || tunerStarting;
+get("begin").disabled = busy;
+get("toggleTuner").disabled = busy;
+}
+
+function releaseMicrophoneIfUnused() {
+if (
+practicing || practiceStarting ||
+tunerEnabled || tunerStarting
+) {
+return;
+}
+
+if (microphoneStream) {
+microphoneStream.getTracks().forEach(track => track.stop());
+}
+
+if (microphoneSource) microphoneSource.disconnect();
+if (analyser) analyser.disconnect();
+
+if (audioContext) {
+audioContext.close().catch(() => {});
+}
+
+microphoneStream = null;
+microphoneSource = null;
+analyser = null;
+audioContext = null;
+samples = null;
+}
+
+function stopPractice(showMessage = true) {
+practiceRequest++;
+playbackRequest++;
+practicing = false;
+mode = "idle";
+heardPlaying = false;
+audio.pause();
+
+releaseMicrophoneIfUnused();
+
+if (showMessage) status("Stopped.");
+}
+
+get("file").addEventListener("change", () => {
+const file = get("file").files[0];
+if (!file) return;
+
+stopPractice(false);
+
+if (recordingURL) URL.revokeObjectURL(recordingURL);
+
+recordingFile = file;
+recordingURL = URL.createObjectURL(file);
+audio.src = recordingURL;
+phrases.length = 0;
+currentPhrase = 0;
+renderPhrases();
+
+get("start").value = 0;
+get("end").value = 0;
+
+status(
+"Recording opened. Mark your phrases, or load saved phrasing."
+);
+});
+
+audio.addEventListener("error", () => {
+stopPractice(false);
+status(
+"The recording could not be loaded. Try another audio file " +
+"or a format supported by this browser."
+);
+});
+
+get("markStart").onclick = () => {
+get("start").value = audio.currentTime.toFixed(2);
+};
+
+get("markEnd").onclick = () => {
+get("end").value = audio.currentTime.toFixed(2);
+};
+
+function markedPhrase() {
+const startText = get("start").value;
+const endText = get("end").value;
+const start = Number(startText);
+const end = Number(endText);
+
+if (!Number.isFinite(audio.duration)) {
+alert("Open a recording and wait for it to load first.");
+return null;
+}
+
+if (
+startText === "" || endText === "" ||
+!Number.isFinite(start) || !Number.isFinite(end) ||
+start < 0 || end <= start || end > audio.duration
+) {
+alert("The end must be after the start and within the recording.");
+return null;
+}
+
+return { start, end };
+}
+
+function renderPhrases() {
+get("phrases").innerHTML = "";
+
+phrases.forEach((phrase, index) => {
+const item = document.createElement("li");
+item.textContent =
+`Phrase ${index + 1}: ${phrase.start.toFixed(2)} – ` +
+`${phrase.end.toFixed(2)} seconds`;
+get("phrases").appendChild(item);
+});
+}
+
+get("add").onclick = () => {
+const phrase = markedPhrase();
+if (!phrase) return;
+
+stopPractice(false);
+phrases.push(phrase);
+renderPhrases();
+get("start").value = phrase.end.toFixed(2);
+status(`Phrase ${phrases.length} added.`);
+};
+
+get("clear").onclick = () => {
+stopPractice(false);
+phrases.length = 0;
+renderPhrases();
+status("Phrase marks cleared.");
+};
+
+get("savePhrasing").onclick = () => {
+if (!recordingFile || !Number.isFinite(audio.duration)) {
+alert("Open a recording and wait for it to load first.");
+return;
+}
+
+if (!phrases.length) {
+alert("Add at least one phrase before saving.");
+return;
+}
+
+const data = {
+app: "Tune Teacher",
+version: 1,
+recording: {
+name: recordingFile.name,
+size: recordingFile.size,
+duration: audio.duration
+},
+phrases: phrases.map(phrase => ({
+start: phrase.start,
+end: phrase.end
+}))
+};
+
+const blob = new Blob(
+[JSON.stringify(data, null, 2)],
+{ type: "application/json" }
+);
+
+const url = URL.createObjectURL(blob);
+const link = document.createElement("a");
+const baseName = recordingFile.name.replace(/\.[^.]+$/, "");
+
+link.href = url;
+link.download = `${baseName}-phrasing.json`;
+document.body.appendChild(link);
+link.click();
+link.remove();
+
+setTimeout(() => URL.revokeObjectURL(url), 10000);
+
+status(
+"Phrasing download requested. Keep this file with your recording."
+);
+};
+
+get("loadPhrasing").onclick = () => {
+if (!recordingFile || !Number.isFinite(audio.duration)) {
+alert("Open the audio recording and wait for it to load first.");
+return;
+}
+
+get("phrasingFile").value = "";
+get("phrasingFile").click();
+};
+
+get("phrasingFile").addEventListener("change", async () => {
+const file = get("phrasingFile").files[0];
+if (!file) return;
+
+const originalRecording = recordingFile;
+const originalDuration = audio.duration;
+let data;
+
+try {
+data = JSON.parse(await file.text());
+
+if (
+!data ||
+data.app !== "Tune Teacher" ||
+data.version !== 1 ||
+!Array.isArray(data.phrases) ||
+data.phrases.length === 0 ||
+!data.recording ||
+typeof data.recording.name !== "string" ||
+!Number.isFinite(data.recording.duration)
+) {
+throw new Error("Invalid phrasing file.");
+}
+
+for (const phrase of data.phrases) {
+if (
+!phrase ||
+typeof phrase.start !== "number" ||
+typeof phrase.end !== "number" ||
+!Number.isFinite(phrase.start) ||
+!Number.isFinite(phrase.end) ||
+phrase.start < 0 ||
+phrase.end <= phrase.start ||
+phrase.end > originalDuration
+) {
+throw new Error("Invalid phrase boundaries.");
+}
+}
+} catch (error) {
+alert(
+"This file could not be loaded. Choose a Tune Teacher " +
+"phrasing file whose phrase times fit this recording."
+);
+return;
+}
+
+if (recordingFile !== originalRecording) {
+alert("The recording changed. Please load the phrasing again.");
+return;
+}
+
+const differentRecording =
+data.recording.name !== recordingFile.name ||
+data.recording.size !== recordingFile.size ||
+Math.abs(data.recording.duration - audio.duration) > 0.25;
+
+if (differentRecording) {
+const proceed = confirm(
+`These phrases were saved for "${data.recording.name}".\n\n` +
+"The current recording appears different. The phrase times " +
+"may not line up. Load them anyway?"
+);
+if (!proceed) return;
+}
+
+if (phrases.length) {
+const replace = confirm(
+"Replace the current phrase marks with the saved ones? " +
+"Save your current marks first if you want to keep them."
+);
+if (!replace) return;
+}
+
+stopPractice(false);
+phrases.length = 0;
+
+for (const phrase of data.phrases) {
+phrases.push({ start: phrase.start, end: phrase.end });
+}
+
+currentPhrase = 0;
+renderPhrases();
+get("start").value = phrases[0].start.toFixed(2);
+get("end").value = phrases[0].end.toFixed(2);
+
+status(
+`Loaded ${phrases.length} phrase` +
+`${phrases.length === 1 ? "" : "s"}. Ready to practice.`
+);
+});
+
+async function playSegment(start, end, newMode, message) {
+const request = ++playbackRequest;
+
+try {
+audio.pause();
+mode = newMode;
+segmentEnd = end;
+audio.currentTime = start;
+status(message);
+await audio.play();
+} catch (error) {
+if (request !== playbackRequest) return;
+stopPractice(false);
+status("Playback could not start. Try again.");
+}
+}
+
+get("preview").onclick = () => {
+const phrase = markedPhrase();
+if (!phrase) return;
+
+stopPractice(false);
+playSegment(
+phrase.start,
+phrase.end,
+"preview",
+"Previewing marked phrase."
+);
+};
+
+async function enableMicrophone() {
+if (
+!navigator.mediaDevices ||
+!navigator.mediaDevices.getUserMedia
+) {
+throw new Error("Microphone access is unavailable.");
+}
+
+if (!analyser) {
+microphoneStream =
+await navigator.mediaDevices.getUserMedia({
+audio: {
+echoCancellation: false,
+noiseSuppression: false,
+autoGainControl: false
+}
+});
+
+const AudioContextClass =
+window.AudioContext || window.webkitAudioContext;
+
+if (!AudioContextClass) {
+throw new Error("Web Audio is unavailable.");
+}
+
+audioContext = new AudioContextClass();
+microphoneSource =
+audioContext.createMediaStreamSource(microphoneStream);
+
+analyser = audioContext.createAnalyser();
+analyser.fftSize = 8192;
+samples = new Float32Array(analyser.fftSize);
+microphoneSource.connect(analyser);
+
+// Never connect the microphone to the speakers.
+}
+
+await audioContext.resume();
+
+if (audioContext.state !== "running") {
+throw new Error("Audio processing could not start.");
+}
+}
+
+function playCurrentPhrase(includePrevious = false) {
+const phrase = phrases[currentPhrase];
+if (!phrase) return;
+
+const joinPrevious = includePrevious && currentPhrase > 0;
+const start = joinPrevious
+? phrases[currentPhrase - 1].start
+: phrase.start;
+
+const message = joinPrevious
+? `Listen: phrases ${currentPhrase} and ${currentPhrase + 1}.`
+: `Listen: phrase ${currentPhrase + 1}.`;
+
+playSegment(start, phrase.end, "playing", message);
+}
+
+get("begin").onclick = async () => {
+if (practiceStarting || tunerStarting) return;
+
+if (!phrases.length) {
+alert("Add at least one phrase first.");
+return;
+}
+
+stopPractice(false);
+const request = ++practiceRequest;
+
+practiceStarting = true;
+updateStartButtons();
+status("Enabling microphone…");
+
+try {
+await enableMicrophone();
+
+// Stop, a new recording, or an edit may have cancelled startup.
+if (request !== practiceRequest) return;
+
+practicing = true;
+currentPhrase = 0;
+playCurrentPhrase();
+} catch (error) {
+if (request === practiceRequest) {
+status(microphoneMessage);
+}
+} finally {
+practiceStarting = false;
+updateStartButtons();
+releaseMicrophoneIfUnused();
+}
+};
+
+// ----- Practice controls -----
+
+get("stop").onclick = () => stopPractice();
+
+get("next").onclick = () => {
+if (!practicing) return;
+
+if (currentPhrase >= phrases.length - 1) {
+stopPractice(false);
+status("You have reached the end of the tune.");
+return;
+}
+
+currentPhrase++;
+heardPlaying = false;
+
+// Hear the previous phrase joined to the new one.
+playCurrentPhrase(true);
+};
+
+document.addEventListener("keydown", event => {
+if (event.code !== "Space" || event.repeat || !practicing) {
+return;
+}
+
+const target = event.target;
+
+if (
+target instanceof Element &&
+target.closest(
+"input, textarea, select, button, audio, [contenteditable]"
+)
+) {
+return;
+}
+
+event.preventDefault();
+get("next").click();
+});
+
+// ----- Tuner -----
+
+function resetTuner(message) {
+get("tunerNote").textContent = "—";
+get("tunerNote").style.color = "";
+get("tunerFrequency").textContent = "No note detected";
+get("tunerMeter").value = 0;
+get("tunerReading").textContent = message;
+lastDetectedNote = null;
+smoothedFrequency = null;
+}
+
+get("toggleTuner").onclick = async () => {
+if (tunerStarting || practiceStarting) return;
+
+if (tunerEnabled) {
+tunerEnabled = false;
+get("toggleTuner").textContent = "Turn tuner on";
+resetTuner("Tuner off.");
+releaseMicrophoneIfUnused();
+return;
+}
+
+tunerStarting = true;
+updateStartButtons();
+resetTuner("Enabling microphone…");
+
+try {
+await enableMicrophone();
+tunerEnabled = true;
+get("toggleTuner").textContent = "Turn tuner off";
+resetTuner("Play a steady note.");
+} catch (error) {
+resetTuner(microphoneMessage);
+} finally {
+tunerStarting = false;
+updateStartButtons();
+releaseMicrophoneIfUnused();
+}
+};
+
+// Compare the waveform with delayed copies to estimate pitch.
+function detectPitch(buffer, sampleRate) {
+const count = Math.floor(buffer.length / 2);
+let mean = 0;
+
+for (let i = 0; i < buffer.length; i++) {
+mean += buffer[i];
+}
+mean /= buffer.length;
+
+let energy = 0;
+
+for (let i = 0; i < count; i++) {
+const value = buffer[i] - mean;
+energy += value * value;
+}
+
+if (Math.sqrt(energy / count) < 0.006) return null;
+
+// Approximate detection range: 40–2500 Hz.
+const minimumLag = Math.max(2, Math.ceil(sampleRate / 2500));
+const maximumLag = Math.min(
+count - 2,
+Math.floor(sampleRate / 40)
+);
+
+if (maximumLag <= minimumLag) return null;
+
+const correlations = new Float32Array(maximumLag + 2);
+let bestLag = -1;
+let bestCorrelation = 0;
+
+for (let lag = minimumLag - 1; lag <= maximumLag + 1; lag++) {
+let cross = 0;
+let energyA = 0;
+let energyB = 0;
+
+for (let i = 0; i < count; i++) {
+const a = buffer[i] - mean;
+const b = buffer[i + lag] - mean;
+cross += a * b;
+energyA += a * a;
+energyB += b * b;
+}
+
+correlations[lag] =
+cross / (Math.sqrt(energyA * energyB) || 1);
+}
+
+// Prefer the first strong local peak to reduce octave errors.
+for (let lag = minimumLag; lag <= maximumLag; lag++) {
+const value = correlations[lag];
+
+if (
+value > 0.88 &&
+value >= correlations[lag - 1] &&
+value > correlations[lag + 1]
+) {
+bestLag = lag;
+break;
+}
+
+if (value > bestCorrelation) {
+bestCorrelation = value;
+bestLag = lag;
+}
+}
+
+if (bestLag < 0 || correlations[bestLag] < 0.8) return null;
+
+const left = correlations[bestLag - 1];
+const centre = correlations[bestLag];
+const right = correlations[bestLag + 1];
+const denominator = left - 2 * centre + right;
+
+const correction = denominator
+? Math.max(-0.5, Math.min(
+0.5,
+0.5 * (left - right) / denominator
+))
+: 0;
+
+return sampleRate / (bestLag + correction);
+}
+
+function updateTuner() {
+if (!audio.paused) {
+resetTuner("Paused while the recording plays.");
+return;
+}
+
+const reference = Number(get("referenceA").value);
+
+if (
+!Number.isFinite(reference) ||
+reference < 400 || reference > 480
+) {
+resetTuner("Choose a reference between 400 and 480 Hz.");
+return;
+}
+
+const frequency = detectPitch(samples, audioContext.sampleRate);
+
+if (!frequency) {
+resetTuner("Listening—play one steady note.");
+return;
+}
+
+const rawNote = Math.round(
+69 + 12 * Math.log2(frequency / reference)
+);
+
+if (rawNote !== lastDetectedNote || smoothedFrequency === null) {
+smoothedFrequency = frequency;
+} else {
+smoothedFrequency =
+smoothedFrequency * 0.65 + frequency * 0.35;
+}
+
+lastDetectedNote = rawNote;
+
+const exactNote =
+69 + 12 * Math.log2(smoothedFrequency / reference);
+const nearestNote = Math.round(exactNote);
+const cents = 100 * (exactNote - nearestNote);
+
+const names = [
+"C", "C♯", "D", "E♭", "E", "F",
+"F♯", "G", "A♭", "A", "B♭", "B"
+];
+
+const name = names[((nearestNote % 12) + 12) % 12];
+const octave = Math.floor(nearestNote / 12) - 1;
+const inTune = Math.abs(cents) <= 5;
+
+get("tunerNote").textContent = name + octave;
+get("tunerNote").style.color = inTune ? "#16733c" : "#243444";
+get("tunerFrequency").textContent =
+`${smoothedFrequency.toFixed(1)} Hz`;
+get("tunerMeter").value = cents;
+
+get("tunerReading").textContent = inTune
+? "In tune"
+: `${Math.abs(cents).toFixed(0)} cents ` +
+(cents < 0 ? "flat" : "sharp");
+}
+
+// ----- Shared playback and microphone monitoring -----
+
+function finishSegment() {
+// Ignore an ended event when no managed segment is playing.
+if (mode !== "preview" && mode !== "playing") return;
+
+audio.pause();
+playbackRequest++;
+
+if (mode === "preview") {
+mode = "idle";
+status("Preview finished.");
+return;
+}
+
+if (practicing) {
+mode = "listening";
+heardPlaying = false;
+
+// Allow speaker sound to decay before listening.
+listenAfter = performance.now() + 500;
+lastSound = listenAfter;
+
+status(
+`Your turn: phrase ${currentPhrase + 1}. ` +
+"Play it back, or tap Next phrase."
+);
+} else {
+mode = "idle";
+}
+}
+
+audio.addEventListener("ended", finishSegment);
+
+function monitor(now) {
+if (
+(mode === "preview" || mode === "playing") &&
+audio.currentTime >= segmentEnd
+) {
+finishSegment();
+}
+
+if (analyser && samples) {
+analyser.getFloatTimeDomainData(samples);
+
+if (
+practicing &&
+mode === "listening" &&
+now >= listenAfter
+) {
+let sum = 0;
+
+for (let i = 0; i < samples.length; i++) {
+sum += samples[i] * samples[i];
+}
+
+const rms = Math.sqrt(sum / samples.length);
+const sensitivity = Number(get("sensitivity").value);
+const threshold = 0.04 / Math.sqrt(sensitivity);
+
+if (rms > threshold) {
+heardPlaying = true;
+lastSound = now;
+} else if (heardPlaying && now - lastSound > 1100) {
+heardPlaying = false;
+playCurrentPhrase();
+}
+}
+
+// Limit pitch calculations to about eight per second.
+if (tunerEnabled && now - lastTunerUpdate >= 125) {
+lastTunerUpdate = now;
+updateTuner();
+}
+}
+
+requestAnimationFrame(monitor);
+}
+
+requestAnimationFrame(monitor);
+</script>
+</body>
+</html>
